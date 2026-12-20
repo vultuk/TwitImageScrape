@@ -16,6 +16,26 @@ enum Provider {
     Flickr,
 }
 
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq, ValueEnum)]
+enum Quality {
+    Small,
+    Medium,
+    Large,
+    #[default]
+    Original,
+}
+
+impl Quality {
+    fn max_side(self) -> u32 {
+        match self {
+            Self::Small => 240,
+            Self::Medium => 500,
+            Self::Large => 1024,
+            Self::Original => 8192,
+        }
+    }
+}
+
 #[derive(Parser)]
 #[command(
     version,
@@ -31,7 +51,11 @@ struct Cli {
     #[arg(short, long, value_enum, default_value = "x")]
     provider: Provider,
 
-    /// Maximum unique image URLs to try (1–1000)
+    /// Flickr only. Maximum long edge 240, 500, 1024 px or best available (default original)
+    #[arg(long, value_enum)]
+    quality: Option<Quality>,
+
+    /// Maximum unique photos to try (1–1000)
     #[arg(short, long, default_value_t = 10, value_parser = clap::value_parser!(u16).range(1..=1000))]
     limit: u16,
 
@@ -91,9 +115,11 @@ fn credential(key: &str) -> Result<String> {
 fn main() -> Result<std::process::ExitCode> {
     let cli = Cli::parse();
     let client = client()?;
-    let urls = providers::API.search(&client, &cli, credential)?;
+    let search = providers::API.search(&client, &cli, credential)?;
     let dir = cli.directory();
-    let summary = download::run(&client, &urls, &dir, usize::from(cli.concurrency))?;
+    let mut summary = download::run(&client, &search.photos, &dir, usize::from(cli.concurrency))?;
+    summary.skipped += search.skipped;
+    summary.failed += search.failed;
     println!(
         "Saved {}, skipped {}, failed {} in {}",
         summary.saved,

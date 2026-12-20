@@ -11,7 +11,7 @@ use reqwest::{
 };
 use serde::de::DeserializeOwned;
 
-use crate::{Cli, Provider};
+use crate::{Cli, Provider, Quality};
 
 pub struct Endpoints<'a> {
     pub x: &'a str,
@@ -27,15 +27,36 @@ pub const API: Endpoints = Endpoints {
 
 type Credential = fn(&str) -> Result<String>;
 
+#[derive(Debug)]
+pub struct Photo {
+    pub urls: Vec<String>,
+    pub max_side: u32,
+}
+
+impl Photo {
+    pub fn single(url: String) -> Self {
+        Self {
+            urls: vec![url],
+            max_side: Quality::Original.max_side(),
+        }
+    }
+}
+
+#[derive(Default, Debug)]
+pub struct Search {
+    pub photos: Vec<Photo>,
+    pub skipped: usize,
+    pub failed: usize,
+}
+
 impl Endpoints<'_> {
-    pub fn search(
-        &self,
-        client: &Client,
-        cli: &Cli,
-        credential: Credential,
-    ) -> Result<Vec<String>> {
+    pub fn search(&self, client: &Client, cli: &Cli, credential: Credential) -> Result<Search> {
+        ensure!(
+            matches!(cli.provider, Provider::Flickr) || cli.quality.is_none(),
+            "--quality requires --provider flickr"
+        );
         let limit = usize::from(cli.limit);
-        match cli.provider {
+        let urls = match cli.provider {
             Provider::X => x::search(
                 client,
                 self.x,
@@ -46,8 +67,12 @@ impl Endpoints<'_> {
             Provider::Instagram => {
                 instagram::search(client, self.instagram, &cli.term, limit, credential)
             }
-            Provider::Flickr => flickr::search(client, self.flickr, &cli.term, limit),
-        }
+            Provider::Flickr => return flickr::search(client, self.flickr, cli),
+        }?;
+        Ok(Search {
+            photos: urls.into_iter().map(Photo::single).collect(),
+            ..Search::default()
+        })
     }
 }
 

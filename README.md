@@ -11,9 +11,28 @@ cargo run --locked -- --provider flickr --limit 3 '#sunset'
 cargo run --locked -- --help
 ```
 
-Look in `images/sunset/` for up to three photos. Quote hashtags so the shell passes the `#` through. [Flickr's public feed](https://www.flickr.com/services/feeds/docs/photos_public/) returns one page of recent tagged images, usually up to 20. It provides small feed images. You can also pass comma-separated tags like `'sunset,beach'`.
+Look in `images/sunset/` for up to three photos. Quote hashtags so the shell passes the `#` through. [Flickr's public feed](https://www.flickr.com/services/feeds/docs/photos_public/) returns one page of recent tagged images, usually up to 20. You can also pass comma-separated tags like `'sunset,beach'`.
 
 For repeated use, run `cargo install --locked --path .` to put `twitimagescrape` on your Cargo binary path.
+
+## Flickr image quality
+
+By default, Flickr searches select the largest permitted size advertised on each public photo page. Use `--quality` to set a maximum long edge. This option applies only to Flickr.
+
+```sh
+twitimagescrape --provider flickr --quality medium --limit 5 mountains
+```
+
+| Quality | Maximum long edge |
+| --- | --- |
+| `small` | 240 px |
+| `medium` | 500 px |
+| `large` | 1024 px |
+| `original` (default) | Best available up to 8192 px |
+
+Flickr may offer only a reduced copy of the upload. The CLI reports the advertised dimensions of the selected size, ignores square thumbnail crops and never guesses original URLs. It tries a smaller listed size if the selected image is missing (HTTP 404), invalid or too large. If no listed size fits, it can use the small image from the feed after confirming permission. It stops trying sizes for a photo on access denial, rate limiting or a disk error.
+
+The CLI checks public page metadata for up to 20 feed entries. It skips photos with downloads disabled, restricted content and videos. If it cannot verify the photo ID or download permission, it counts a failure and leaves that photo untouched. Changes to Flickr’s page format can prevent these checks. A rate limit on photo pages stops further batches of checks.
 
 ## X and Instagram
 
@@ -42,8 +61,8 @@ Supply one hashtag, with or without `#`, using letters, numbers and underscores.
 
 ## Downloads and limits
 
-- `--limit` counts unique image URLs to try, including existing files and failed downloads. The default is 10 and the range is 1–1000. X and Instagram each stop after at most 10 pages of results. A search may return fewer images than requested.
-- `--concurrency` controls simultaneous downloads. The default is 4 and the range is 1–16. Each request times out after 30 seconds. Redirects are disabled.
+- `--limit` counts unique photos to try, including existing files and failed downloads. Flickr counts multiple sizes of one photo once. Skips and failures during permission checks are reported separately from this limit. The default is 10 and the range is 1–1000. X and Instagram each stop after at most 10 pages of results. A search may return fewer images than requested.
+- `--concurrency` bounds concurrent photo-page checks and downloads. The default is 4 and the range is 1–16. Photo-page checks time out after 10 seconds and read up to 2 MiB. Other requests time out after 30 seconds. Redirects are disabled.
 - `--output` selects the exact destination directory. By default, the program creates a safe directory under `images/` from the first 60 characters of the term after removing leading hashes. Punctuation other than hyphens becomes underscores.
 - Files use the SHA-256 hash of the full URL and the detected image extension. Identical URLs are downloaded once. Changed or renewed URLs can produce separate files for the same picture. Existing files are preserved.
 - The downloader accepts HTTPS images up to 20 MiB and 8192 pixels per side. It checks that JPEG, PNG, GIF or WebP data can be decoded before saving the original bytes.

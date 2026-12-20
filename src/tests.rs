@@ -2,6 +2,7 @@
 use super::*;
 use anyhow::bail;
 use reqwest::Url;
+use serde_json::{Value, json};
 use std::{collections::HashMap, thread};
 use tiny_http::{Response, Server};
 
@@ -68,8 +69,25 @@ fn fixture<T>(
             }
             seen
         });
-        (run(&endpoints, &client), worker.join().unwrap())
+        let result = run(&endpoints, &client);
+        let seen = worker.join().unwrap();
+        assert!(
+            server.try_recv().unwrap().is_none(),
+            "unexpected extra request"
+        );
+        (result, seen)
     })
+}
+
+fn single_urls(result: providers::Search) -> Vec<String> {
+    result
+        .photos
+        .into_iter()
+        .map(|p| {
+            assert_eq!(p.urls.len(), 1);
+            p.urls.into_iter().next().unwrap()
+        })
+        .collect()
 }
 
 fn search(args: &[&str], replies: &[&str]) -> (Result<Vec<String>>, Vec<Request>) {
@@ -77,7 +95,7 @@ fn search(args: &[&str], replies: &[&str]) -> (Result<Vec<String>>, Vec<Request>
     fixture(
         replies.len(),
         |_, i| (200, replies[i].as_bytes().to_vec()),
-        |api, client| api.search(client, &cli, dummy),
+        |api, client| api.search(client, &cli, dummy).map(single_urls),
     )
 }
 
@@ -115,15 +133,21 @@ fn cli_options_and_bounds() {
 #[test]
 fn flickr_one_page() {
     let args = ["--provider", "flickr", "#café & art,summer"];
-    let (urls, reqs) = search(
-        &args,
-        &[
-            r#"{"items":[{"media":{"m":"https://img/a.jpg?x=2&y=1"}},{"media":{"m":"https://img/b.jpg"}}]}"#,
-        ],
+    let cli = Cli::parse_from(["test", "-c", "1"].into_iter().chain(args));
+    let (urls, reqs) = fixture(
+        3,
+        |base, i| match i {
+            0 => (200, feed(base, &[1, 2])),
+            _ => (200, photo_page(i, json!({}), true)),
+        },
+        |api, client| single_urls(api.search(client, &cli, dummy).unwrap()),
     );
     assert_eq!(
-        urls.unwrap(),
-        ["https://img/a.jpg?x=2&y=1", "https://img/b.jpg"]
+        urls,
+        [
+            "https://live.staticflickr.com/12/1_a_m.jpg",
+            "https://live.staticflickr.com/12/2_a_m.jpg"
+        ]
     );
     assert_eq!(reqs[0].path, "/feed");
     assert!(reqs[0].authorization.is_none());
@@ -179,7 +203,7 @@ fn x_search_missing_credentials_and_redaction() {
         let (result, _) = fixture(
             1,
             |_, _| (status, b"dummy-secret".to_vec()),
-            |api, client| api.search(client, &cli, dummy),
+            |api, client| api.search(client, &cli, dummy).map(single_urls),
         );
         let err = format!("{:#}", result.unwrap_err());
         assert!(err.contains(&status.to_string()));
@@ -230,7 +254,7 @@ fn instagram_pagination_has_a_page_budget() {
             };
             (200, body.to_string().into_bytes())
         },
-        |api, client| api.search(client, &cli, dummy),
+        |api, client| api.search(client, &cli, dummy).map(single_urls),
     );
     assert_eq!(urls.unwrap(), ["https://img/1", "https://img/0"]);
     assert_eq!(reqs.len(), 11);
@@ -268,17 +292,17 @@ fn download_exact_images_without_credentials_or_overwriting() {
             (200, body.to_string().into_bytes())
         },
         |api, client| {
-            let urls = api.search(client, &cli, dummy).unwrap();
-            let run = || download::run(client, &urls, dir.path(), 2).unwrap();
+            let photos = api.search(client, &cli, dummy).unwrap().photos;
+            let run = || download::run(client, &photos, dir.path(), 2).unwrap();
             let first = run();
             assert_eq!((first.saved, first.skipped, first.failed), (2, 0, 0));
             assert_eq!(first.exit_code(), ExitCode::SUCCESS);
             let path = |url: &str| dir.path().join(format!("{:x}.png", Sha256::digest(url)));
             assert_eq!(fs::read_dir(dir.path()).unwrap().count(), 2);
-            for url in &urls {
-                assert_eq!(fs::read(path(url)).unwrap(), png());
+            for photo in &photos {
+                assert_eq!(fs::read(path(&photo.urls[0])).unwrap(), png());
             }
-            let existing = path(&urls[0]);
+            let existing = path(&photos[0].urls[0]);
             fs::write(&existing, b"original").unwrap();
             let second = run();
             assert_eq!((second.saved, second.skipped, second.failed), (0, 2, 0));
@@ -318,10 +342,293 @@ fn download_failure_keeps_output_clean() {
                 "file:///etc/passwd".to_owned(),
                 "https://name:password@example.invalid/".to_owned(),
             ];
-            download::run(client, &urls, dir.path(), 1).unwrap()
+            download::run(client, &urls.map(providers::Photo::single), dir.path(), 1).unwrap()
         },
     );
     assert_eq!((summary.saved, summary.skipped, summary.failed), (0, 0, 6));
     assert_eq!(summary.exit_code(), std::process::ExitCode::FAILURE);
     assert_eq!(std::fs::read_dir(dir.path()).unwrap().count(), 0);
+}
+
+fn feed(base: &str, ids: &[usize]) -> Vec<u8> {
+    let items: Vec<_> = ids
+        .iter()
+        .map(|id| {
+            json!({
+                "link": format!("{base}/photos/owner/{id}/"),
+                "media": {"m": format!("https://live.staticflickr.com/12/{id}_a_m.jpg")}
+            })
+        })
+        .collect();
+    json!({"items":items}).to_string().into_bytes()
+}
+
+fn photo_page(id: usize, sizes: Value, allowed: bool) -> Vec<u8> {
+    let data = json!({
+        "photoId": id.to_string(),
+        "photoModel":{"id":id.to_string(),"sizes":sizes,"engagement":{"canDownload":allowed}}
+    });
+    format!("initialView: {{ name:'photo-page-scrappy-view', params: {data} }}, trailing: true")
+        .into_bytes()
+}
+
+#[test]
+fn quality_cli() {
+    let base = ["test", "-p", "flickr", "mountains"];
+    assert_eq!(
+        Cli::parse_from(base).quality.unwrap_or_default(),
+        Quality::Original
+    );
+    for (arg, expected) in [
+        ("small", Quality::Small),
+        ("medium", Quality::Medium),
+        ("large", Quality::Large),
+        ("original", Quality::Original),
+    ] {
+        let cli = Cli::parse_from(base.into_iter().chain(["--quality", arg]));
+        assert_eq!(cli.quality, Some(expected));
+    }
+    assert!(Cli::try_parse_from(base.into_iter().chain(["--quality", "max"])).is_err());
+    for provider in ["x", "instagram"] {
+        let cli = Cli::parse_from(["test", "-p", provider, "--quality", "original", "tag"]);
+        let err = providers::API
+            .search(&client().unwrap(), &cli, |_| {
+                panic!("must validate before login")
+            })
+            .unwrap_err();
+        assert!(err.to_string().contains("--provider flickr"));
+    }
+}
+
+#[test]
+fn quality_permission_checks_each_photo_before_selecting() {
+    let cli = Cli::parse_from(["test", "-p", "flickr", "-l", "1", "mountains"]);
+    let (result, requests) = fixture(
+        10,
+        |base, i| match i {
+            0 => (200, feed(base, &[1, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10])),
+            1 => (200, photo_page(1, json!({}), false)),
+            2 => (200, photo_page(22, json!({}), true)),
+            3 => (200, b"no permission data".to_vec()),
+            4 => (500, photo_page(4, json!({}), true)),
+            5 => {
+                let no_permission =
+                    br#"initialView: {params: {"photoId":"5","photoModel":{"id":"5"}}"#;
+                (200, no_permission.to_vec())
+            }
+            6 => {
+                let partial = br#"initialView: {params: {"photoId":"6",
+                    "photoModel":{"id":"6","engagement":{"canDownload":true}"#;
+                (200, partial.to_vec())
+            }
+            7 | 8 => {
+                let flag = if i == 7 {
+                    "needsInterstitial"
+                } else {
+                    "isVideo"
+                };
+                let data = json!({
+                    "photoId": i.to_string(),
+                    "photoModel": {
+                        "id": i.to_string(),
+                        flag: true,
+                        "engagement": {"canDownload": true}
+                    }
+                });
+                (200, format!("initialView: {{params: {data}").into_bytes())
+            }
+            _ => (200, photo_page(i, json!({}), true)),
+        },
+        |api, client| api.search(client, &cli, dummy).unwrap(),
+    );
+    assert_eq!((result.skipped, result.failed), (3, 5));
+    assert_eq!(
+        single_urls(result),
+        ["https://live.staticflickr.com/12/9_a_m.jpg"]
+    );
+    for (i, request) in requests.iter().enumerate().skip(1) {
+        assert_eq!(request.path, format!("/photos/owner/{i}/"));
+        assert!(request.authorization.is_none());
+    }
+}
+
+#[test]
+fn quality_permission_rejects_untrusted_links_and_mismatched_feed_urls() {
+    let cli = Cli::parse_from(["test", "-p", "flickr", "mountains"]);
+    let (result, _) = fixture(
+        1,
+        |_, _| {
+            let body = json!({"items": [
+                {
+                    "link": "https://www.flickr.com.invalid/photos/me/1/",
+                    "media": {"m": "https://live.staticflickr.com/12/1_a_m.jpg"}
+                },
+                {
+                    "link": "https://www.flickr.com/photos/me/2/",
+                    "media": {"m": "https://live.staticflickr.com/12/3_a_m.jpg"}
+                }
+            ]});
+            (200, body.to_string().into_bytes())
+        },
+        |api, client| api.search(client, &cli, dummy).unwrap(),
+    );
+    assert!(result.photos.is_empty());
+    assert_eq!(result.failed, 2);
+}
+
+#[test]
+fn quality_download_falls_back_in_order_once_per_photo() {
+    use sha2::{Digest, Sha256};
+    use std::fs;
+    let cli = Cli::parse_from(["test", "-p", "flickr", "-l", "1", "mountains"]);
+    let dir = tempfile::tempdir().unwrap();
+    let (_, requests) = fixture(
+        6,
+        |base, i| match i {
+            0 => (200, feed(base, &[1, 2])),
+            1 => (
+                200,
+                photo_page(
+                    1,
+                    json!({
+                        "s":{"width":240,"height":160,"url":format!("{base}/12/1_a_m.jpg")},
+                        "m":{"width":500,"height":300,"url":format!("{base}/12/1_a.jpg")},
+                        "z":{"width":640,"height":480,"url":format!("{base}/12/1_a_z.jpg")},
+                        "o":{"width":3000,"height":2100,"url":format!("{base}/12/1_other_o.jpg")},
+                        "t":{"width":100,"height":70,"url":format!("{base}/12/1_a_t.jpg")}
+                    }),
+                    true,
+                ),
+            ),
+            2 => (404, png()),
+            3 => (200, b"<html>".to_vec()),
+            4 => (200, vec![0; 20 * 1024 * 1024 + 1]),
+            _ => (200, png()),
+        },
+        |api, client| {
+            let result = api.search(client, &cli, dummy).unwrap();
+            assert_eq!(result.photos.len(), 1);
+            let stats = download::run(client, &result.photos, dir.path(), 2).unwrap();
+            assert_eq!((stats.saved, stats.failed, stats.skipped), (1, 0, 0));
+            let path = dir.path().join(format!(
+                "{:x}.png",
+                Sha256::digest(&result.photos[0].urls[3])
+            ));
+            assert_eq!(fs::read(&path).unwrap(), png());
+            assert_eq!(fs::read_dir(dir.path()).unwrap().count(), 1);
+            fs::write(&path, b"preserve").unwrap();
+            let existing = providers::Photo {
+                urls: result.photos[0].urls[3..].to_vec(),
+                max_side: 240,
+            };
+            let stats = download::run(client, &[existing], dir.path(), 2).unwrap();
+            assert_eq!(stats.skipped, 1);
+            assert_eq!(fs::read(path).unwrap(), b"preserve");
+        },
+    );
+    assert!(requests.iter().all(|req| req.authorization.is_none()));
+    assert_eq!(
+        requests
+            .iter()
+            .map(|req| req.path.as_str())
+            .collect::<Vec<_>>(),
+        [
+            "/feed",
+            "/photos/owner/1/",
+            "/12/1_other_o.jpg",
+            "/12/1_a_z.jpg",
+            "/12/1_a.jpg",
+            "/12/1_a_m.jpg"
+        ]
+    );
+}
+
+#[test]
+fn quality_download_stops_on_denial_throttling_or_disk_error() {
+    use sha2::{Digest, Sha256};
+    use std::fs;
+    for status in [401, 403, 429, 200, 404] {
+        let dir = tempfile::tempdir().unwrap();
+        let (stats, _) = fixture(
+            if status == 404 { 2 } else { 1 },
+            |_, _| (status, png()),
+            |api, client| {
+                let photo = providers::Photo {
+                    urls: vec![api.x.into(), api.flickr.into()],
+                    max_side: 240,
+                };
+                if status == 200 {
+                    // Force a disk error at publication with a directory at the target file path.
+                    fs::create_dir(dir.path().join(format!("{:x}.png", Sha256::digest(api.x))))
+                        .unwrap();
+                }
+                download::run(client, &[photo], dir.path(), 1).unwrap()
+            },
+        );
+        assert_eq!((stats.saved, stats.failed, stats.skipped), (0, 1, 0));
+        assert_eq!(
+            fs::read_dir(dir.path()).unwrap().count(),
+            usize::from(status == 200)
+        );
+    }
+}
+
+#[test]
+fn quality_permission_stops_new_batches_on_throttling() {
+    let cli = Cli::parse_from(["test", "-p", "flickr", "-c", "1", "mountains"]);
+    let (result, requests) = fixture(
+        3,
+        |base, i| match i {
+            0 => {
+                let mut body: Value = serde_json::from_slice(&feed(base, &[1, 1, 2, 3])).unwrap();
+                body["items"][1]["link"] = json!(format!("{base}/photos/another-owner/1/"));
+                (200, body.to_string().into_bytes())
+            }
+            1 => (403, photo_page(1, json!({}), true)),
+            _ => (429, photo_page(2, json!({}), true)),
+        },
+        |api, client| api.search(client, &cli, dummy).unwrap(),
+    );
+    assert_eq!(requests[2].path, "/photos/owner/2/");
+    assert!(result.photos.is_empty());
+    assert_eq!((result.failed, result.skipped), (1, 1));
+}
+
+#[test]
+fn quality_download_checks_actual_dimensions() {
+    let cli = Cli::parse_from(["test", "-p", "flickr", "--quality", "small", "mountains"]);
+    let dir = tempfile::tempdir().unwrap();
+    let (stats, reqs) = fixture(
+        4,
+        |base, i| match i {
+            0 => (200, feed(base, &[1])),
+            1 => (
+                200,
+                photo_page(
+                    1,
+                    json!({
+                        "m":{"width":500,"height":300,"url":format!("{base}/12/1_a.jpg")},
+                        "s":{"width":240,"height":160,"url":format!("{base}/12/1_a_m.jpg")},
+                        "t":{"width":100,"height":70,"url":format!("{base}/12/1_a_t.jpg")}
+                    }),
+                    true,
+                ),
+            ),
+            2 => {
+                let mut data = std::io::Cursor::new(Vec::new());
+                image::GrayImage::new(10, 241)
+                    .write_to(&mut data, image::ImageFormat::Png)
+                    .unwrap();
+                (200, data.into_inner())
+            }
+            _ => (200, png()),
+        },
+        |api, client| {
+            let result = api.search(client, &cli, dummy).unwrap();
+            download::run(client, &result.photos, dir.path(), 1).unwrap()
+        },
+    );
+    assert_eq!(reqs[2].path, "/12/1_a_m.jpg");
+    assert_eq!(reqs[3].path, "/12/1_a_t.jpg");
+    assert_eq!((stats.saved, stats.failed), (1, 0));
 }
