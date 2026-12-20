@@ -133,7 +133,7 @@ fn cli_options_and_bounds() {
 #[test]
 fn flickr_one_page() {
     let args = ["--provider", "flickr", "#café & art,summer"];
-    let cli = Cli::parse_from(["test", "-c", "1"].into_iter().chain(args));
+    let cli = Cli::parse_from(["test", "-c", "1", "-l", "2"].into_iter().chain(args));
     let (urls, reqs) = fixture(
         3,
         |base, i| match i {
@@ -596,7 +596,16 @@ fn quality_permission_stops_new_batches_on_throttling() {
 
 #[test]
 fn quality_download_checks_actual_dimensions() {
-    let cli = Cli::parse_from(["test", "-p", "flickr", "--quality", "small", "mountains"]);
+    let cli = Cli::parse_from([
+        "test",
+        "-p",
+        "flickr",
+        "--quality",
+        "small",
+        "-l",
+        "1",
+        "mountains",
+    ]);
     let dir = tempfile::tempdir().unwrap();
     let (stats, reqs) = fixture(
         4,
@@ -794,7 +803,8 @@ fn flickr_filter_fallback() {
     );
     assert!(reqs.iter().all(|request| request.authorization.is_none()));
     let query = &reqs[2].query;
-    assert_eq!(query.len(), 5);
+    assert_eq!(query.len(), 6);
+    assert_eq!(query["page"], "1");
     assert_eq!(query["tags"], "café,portrait");
     assert_eq!(query["tag_mode"], "all");
     assert_eq!(query["content_type"], "1");
@@ -808,15 +818,8 @@ fn flickr_filter_fallback() {
 }
 
 #[test]
-fn flickr_filter_stop_after_empty_partial_or_failed_feed() {
-    for (limit, status) in [
-        ("1", 200),
-        ("3", 200),
-        ("3", 401),
-        ("3", 403),
-        ("3", 429),
-        ("3", 500),
-    ] {
+fn flickr_filter_stop_after_empty_full_or_failed_feed() {
+    for (limit, status) in [("1", 200), ("3", 401), ("3", 403), ("3", 429), ("3", 500)] {
         let cli = Cli::parse_from(["test", "-p", "flickr", "-l", limit, "portrait"]);
         let (result, _) = fixture(
             2,
@@ -861,12 +864,12 @@ fn flickr_filter_stop_on_malformed_or_untrusted_public_results() {
             0 => (200, feed(base, &[1])),
             1 => (200, photo_page(1, json!({}), false)),
             _ => {
-                let mut entries = vec![public_entry(2); 21];
+                let mut entries = vec![public_entry(2); 26];
                 entries[0]["data"]["pathAlias"] = json!("../../outside");
                 entries[1]["data"]["sizes"]["data"]["s"]["data"]["url"] =
                     json!("https://bad.invalid/12/2_a_m.jpg");
                 entries[2]["data"]["isPublic"] = json!(false);
-                for item in &mut entries[3..20] {
+                for item in &mut entries[3..25] {
                     item["data"]["license"] = json!(0);
                 }
                 (200, public_page(entries))
@@ -876,4 +879,155 @@ fn flickr_filter_stop_on_malformed_or_untrusted_public_results() {
     );
     assert!(result.photos.is_empty());
     assert_eq!(result.failed, 2);
+}
+
+fn numbered_page(number: usize, entries: Vec<Value>, end: bool) -> Vec<u8> {
+    let mut rows = vec![Value::Null; (number - 1) * 25];
+    rows.extend(entries);
+    let data = json!({"main":{"search-photos-lite-models":[{"data":{
+        "apiParams":{"page":number.to_string()},
+        "photos":{"data":{"_data":rows,"fetchedEnd":end,"totalItems":4000}}
+    }}]}});
+    format!("<script>data={data};</script>").into_bytes()
+}
+
+fn licensed_photo(id: usize) -> Vec<u8> {
+    let page = json!({"photoId":id.to_string(),"photoModel":search_photo(id)});
+    format!("initialView: {{params: {page}}}").into_bytes()
+}
+
+#[test]
+fn flickr_pagination_fill() {
+    let cli = Cli::parse_from(["test", "-p", "flickr", "-c", "1", "-l", "26", "#café,sky"]);
+    let (result, requests) = fixture(
+        29,
+        |base, i| match i {
+            0 => (200, feed(base, &[1])),
+            1 => (200, photo_page(1, json!({}), true)),
+            2 => (
+                200,
+                numbered_page(1, (1..=25).map(public_entry).collect(), false),
+            ),
+            3..=26 => (200, licensed_photo(i - 1)),
+            27 => (
+                200,
+                numbered_page(2, (25..=27).map(public_entry).collect(), false),
+            ),
+            _ => (200, licensed_photo(26)),
+        },
+        |api, client| api.search(client, &cli, dummy).unwrap(),
+    );
+    assert_eq!((result.photos.len(), result.failed), (26, 0));
+    assert_eq!(
+        result.photos[0].urls[0],
+        "https://live.staticflickr.com/12/1_a_m.jpg"
+    );
+    assert!(requests.iter().all(|req| req.authorization.is_none()));
+    for (page, idx) in [(1, 2), (2, 27)] {
+        let req = &requests[idx];
+        assert_eq!(req.path, "/search/");
+        assert_eq!(req.query.len(), 6);
+        assert_eq!(req.query["page"], page.to_string());
+        assert_eq!(req.query["tags"], "café,sky");
+        assert_eq!(req.query["tag_mode"], "all");
+        assert_eq!(req.query["content_type"], "1");
+        assert_eq!(req.query["safe_search"], "1");
+        assert_eq!(req.query["license"], "1,2,3,4,5,6,9,10");
+    }
+    for id in 2..=26 {
+        let req = &requests[if id == 26 { 28 } else { id + 1 }];
+        assert_eq!(req.path, format!("/photos/artist/{id}/"));
+        assert_eq!(
+            result.photos[id - 1].urls[0],
+            format!("https://live.staticflickr.com/12/{id}_a_o.jpg")
+        );
+    }
+}
+
+#[test]
+fn flickr_pagination_stop_after_filtered_and_short_pages() {
+    let cli = Cli::parse_from(["test", "-p", "flickr", "-c", "1", "portrait"]);
+    let (result, requests) = fixture(
+        7,
+        |base, i| match i {
+            0 => (200, feed(base, &[1])),
+            1 => (200, photo_page(1, json!({}), false)),
+            2 => {
+                let mut entry = public_entry(2);
+                entry["data"]["license"] = json!(0);
+                (200, numbered_page(1, vec![entry], false))
+            }
+            3 => (200, numbered_page(2, vec![public_entry(3)], false)),
+            4 => (404, vec![]),
+            5 => (200, numbered_page(3, vec![public_entry(4)], true)),
+            _ => (200, licensed_photo(4)),
+        },
+        |api, client| api.search(client, &cli, dummy).unwrap(),
+    );
+    assert_eq!(requests[5].query["page"], "3");
+    assert_eq!((result.skipped, result.failed), (2, 0));
+    assert_eq!(
+        single_urls(result),
+        ["https://live.staticflickr.com/12/4_a_o.jpg"]
+    );
+}
+
+#[test]
+fn flickr_pagination_stop_on_empty_repeat_cap_or_satisfied_limit() {
+    for (mode, pages) in [("empty", 1), ("repeat", 2), ("cap", 20), ("satisfied", 0)] {
+        let cli = Cli::parse_from(["test", "-p", "flickr", "-l", "1", "portrait"]);
+        let (result, requests) = fixture(
+            pages + 2,
+            |base, i| match i {
+                0 => (200, feed(base, &[1])),
+                1 => (200, photo_page(1, json!({}), mode == "satisfied")),
+                _ => {
+                    let mut entry = public_entry(if mode == "repeat" { 2 } else { i });
+                    entry["data"]["title"] = json!("Digital art");
+                    let rows = if mode == "empty" { vec![] } else { vec![entry] };
+                    (200, numbered_page(i - 1, rows, false))
+                }
+            },
+            |api, client| api.search(client, &cli, dummy).unwrap(),
+        );
+        assert_eq!(result.failed, 0);
+        assert_eq!(result.photos.len(), usize::from(mode == "satisfied"));
+        assert_eq!(
+            requests.iter().filter(|req| req.path == "/search/").count(),
+            pages
+        );
+    }
+}
+
+#[test]
+fn flickr_pagination_error_preserves_previous_pages() {
+    let cli = Cli::parse_from(["test", "-p", "flickr", "portrait"]);
+    for failure in [
+        (200, numbered_page(3, vec![public_entry(3)], true)),
+        (200, b"<html>unexpected response".to_vec()),
+        (403, vec![]),
+        (429, vec![]),
+        (500, vec![]),
+    ] {
+        let (result, reqs) = fixture(
+            5,
+            |base, i| match i {
+                0 => (200, feed(base, &[1])),
+                1 => (200, photo_page(1, json!({}), true)),
+                2 => (200, numbered_page(1, vec![public_entry(2)], false)),
+                3 => (200, licensed_photo(2)),
+                _ => failure.clone(),
+            },
+            |api, client| api.search(client, &cli, dummy).unwrap(),
+        );
+        assert_eq!(reqs[4].query["page"], "2");
+        assert_eq!(result.failed, 1);
+        assert_eq!(
+            single_urls(result),
+            [
+                "https://live.staticflickr.com/12/1_a_m.jpg",
+                "https://live.staticflickr.com/12/2_a_o.jpg"
+            ]
+        );
+    }
 }

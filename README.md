@@ -1,6 +1,6 @@
 # TwitImageScrape
 
-Search X (Twitter) posts, Instagram hashtags or the Flickr public feed and save images locally. Each command searches one provider and exits. X is the default. The program never switches providers automatically.
+Search X (Twitter) posts, Instagram hashtags or public Flickr photos and save images locally. Each command searches one provider and exits. X is the default. The program never switches providers automatically.
 
 ## Try it without an API key
 
@@ -19,7 +19,13 @@ For repeated use, run `cargo install --locked --path .` to put `twitimagescrape`
 
 Flickr searches automatically skip items classified as non-photos and entries with tags that indicate digital artwork, virtual worlds, AI-generated images or screenshots. The filter matches whole tags such as `secondlife`, `virtualphotography`, `digitalart` and `aiart`. It also checks titles and descriptions for phrases such as “Second Life” and “Poser animation”. These metadata checks can miss artwork or skip a mislabeled photograph.
 
-Filtered items count as skipped and leave room for more photos under `--limit`. The CLI checks up to 20 recent feed entries. If every entry in a nonempty feed is skipped, it checks up to 20 more results from one public Flickr search for all the same tags. It stops after the feed if the feed is empty, any photo qualifies, a check fails, Flickr denies page access or a rate limit applies.
+Filtered items count as skipped and leave room for more photos under `--limit`. The CLI starts with up to 20 entries from the public feed. If a nonempty feed yields fewer eligible photos than requested and its checks succeed, the CLI searches Flickr for all the same tags. It checks up to 20 search pages of 25 results each and ignores duplicate photo IDs across the feed and search pages.
+
+```sh
+twitimagescrape --provider flickr --limit 100 mountains,sky
+```
+
+The limit is an upper bound. Flickr can return short pages or several pages of filtered results. The CLI prints each page number and stops when it reaches the limit, the page cap, an empty or repeated page, or Flickr stops indicating more results. It also stops requesting new pages on access denial, rate limits or a search page error. If a later page fails, the CLI still tries the eligible photos it already found and exits with status 1.
 
 The extra search requests photos only, with SafeSearch enabled and [Creative Commons and public domain filters](https://www.flickr.com/creativecommons/). Each result still needs matching license information and explicit download permission on its photo page. Check the license before reuse. It may require attribution, noncommercial use, sharing adaptations under the same license or distributing only unchanged copies.
 
@@ -72,7 +78,7 @@ Supply one hashtag, with or without `#`, using letters, numbers and underscores.
 ## Downloads and limits
 
 - `--limit` counts unique photos to try, including existing files and failed downloads. Flickr counts multiple sizes of one photo once. Skips and failures during permission checks are reported separately from this limit. The default is 10 and the range is 1–1000. X and Instagram each stop after at most 10 pages of results. A search may return fewer images than requested.
-- `--concurrency` bounds concurrent photo-page checks and downloads. The default is 4 and the range is 1–16. Photo-page checks and the extra public search time out after 10 seconds and read up to 2 MiB each. Other requests time out after 30 seconds. Redirects are disabled.
+- `--concurrency` bounds concurrent photo-page checks and downloads. The default is 4 and the range is 1–16. Each Flickr photo or search page request times out after 10 seconds and reads up to 2 MiB. Other requests time out after 30 seconds. Redirects are disabled.
 - `--output` selects the exact destination directory. By default, the program creates a safe directory under `images/` from the first 60 characters of the term after removing leading hashes. Punctuation other than hyphens becomes underscores.
 - Files use the SHA-256 hash of the full URL and the detected image extension. Identical URLs are downloaded once. Changed or renewed URLs can produce separate files for the same picture. Existing files are preserved.
 - The downloader accepts HTTPS images up to 20 MiB and 8192 pixels per side. It checks that JPEG, PNG, GIF or WebP data can be decoded before saving the original bytes.

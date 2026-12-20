@@ -40,6 +40,15 @@ enum Resolution {
     RateLimited,
 }
 
+const MAX_SEARCH_PAGES: usize = 20;
+const PAGE_SIZE: usize = 25;
+
+struct PublicPage {
+    ids: Vec<String>,
+    entries: Vec<Result<Source>>,
+    has_more: bool,
+}
+
 pub fn search(client: &Client, endpoint: &str, cli: &Cli) -> Result<Search> {
     let tags = cli.term.strip_prefix('#').unwrap_or(&cli.term);
     let feed: Feed = json(client.get(endpoint).query(&[
@@ -49,17 +58,48 @@ pub fn search(client: &Client, endpoint: &str, cli: &Cli) -> Result<Search> {
     ]))?;
     let mut result = Search::default();
     let mut seen = HashSet::new();
+    if feed.items.is_empty() {
+        return Ok(result);
+    }
     let entries = feed.items.into_iter().take(20).map(source);
-    let denied = collect_photos(client, cli, entries, &mut seen, &mut result);
-    if result.photos.is_empty() && result.skipped > 0 && result.failed == 0 && !denied {
-        eprintln!("No eligible feed photos, checking one public Flickr search page");
-        let entries = public_search(client, endpoint, tags)?;
-        collect_photos(client, cli, entries.into_iter(), &mut seen, &mut result);
+    let blocked = collect_photos(client, cli, entries, &mut seen, &mut result);
+    if blocked || result.failed > 0 {
+        return Ok(result);
+    }
+
+    let mut pages = HashSet::new();
+    for number in 1..=MAX_SEARCH_PAGES {
+        if result.photos.len() >= usize::from(cli.limit) {
+            break;
+        }
+        eprintln!("Checking Flickr search page {number}");
+        let page = match public_search(client, endpoint, tags, number) {
+            Ok(page) => page,
+            Err(error) if result.photos.is_empty() => return Err(error),
+            Err(error) => {
+                eprintln!("Flickr search page {number} failed: {error}");
+                result.failed += 1;
+                break;
+            }
+        };
+        if page.ids.is_empty() || !pages.insert(page.ids) {
+            break;
+        }
+        let blocked = collect_photos(
+            client,
+            cli,
+            page.entries.into_iter(),
+            &mut seen,
+            &mut result,
+        );
+        if blocked || !page.has_more {
+            break;
+        }
     }
     Ok(result)
 }
 
-// Keep HTTP access denial distinct from a creator disabling downloads.
+// HTTP denial or throttling stops pagination. A creator disabling downloads only skips that photo.
 fn collect_photos(
     client: &Client,
     cli: &Cli,
@@ -112,10 +152,10 @@ fn collect_photos(
             }
         });
     }
-    denied
+    denied || throttled
 }
 
-fn public_search(client: &Client, endpoint: &str, tags: &str) -> Result<Vec<Result<Source>>> {
+fn public_search(client: &Client, endpoint: &str, tags: &str, number: usize) -> Result<PublicPage> {
     // Both the search and each photo page stay on the configured Flickr origin.
     let origin = Url::parse(endpoint)?.origin().ascii_serialization();
     let response = client
@@ -126,6 +166,7 @@ fn public_search(client: &Client, endpoint: &str, tags: &str) -> Result<Vec<Resu
             ("content_type", "1"),
             ("safe_search", "1"),
             ("license", "1,2,3,4,5,6,9,10"),
+            ("page", &number.to_string()),
         ])
         .timeout(Duration::from_secs(10))
         .send()
@@ -148,19 +189,40 @@ fn public_search(client: &Client, endpoint: &str, tags: &str) -> Result<Vec<Resu
         .context("missing public Flickr search metadata")?;
     let data = Value::deserialize(&mut serde_json::Deserializer::from_str(main))
         .map_err(|_| anyhow!("invalid public Flickr search metadata"))?;
-    let entries = data
-        .pointer("/search-photos-lite-models/0/data/photos/data/_data")
-        .and_then(Value::as_array)
+    let model = &data["search-photos-lite-models"][0]["data"];
+    if let Some(returned) = model["apiParams"].get("page") {
+        ensure!(
+            returned == number || returned == &number.to_string(),
+            "Flickr returned the wrong search page"
+        );
+    }
+    let photos = &model["photos"]["data"];
+    let rows = photos["_data"]
+        .as_array()
         .context("missing public Flickr photo list")?;
-    Ok(entries
-        .iter()
-        .take(20)
-        .map(|entry| &entry["data"])
-        .filter(|photo| {
-            photo["isPublic"] == true && matches!(photo["license"].as_u64(), Some(1..=6 | 9 | 10))
-        })
-        .map(|photo| search_source(&origin, photo))
-        .collect())
+    // Flickr pads later pages with nulls for earlier positions. Real pages may
+    // also be short even when there are additional results.
+    let mut ids = Vec::new();
+    let mut entries = Vec::new();
+    for row in rows.iter().filter(|entry| !entry.is_null()).take(PAGE_SIZE) {
+        let photo = &row["data"];
+        let id = photo["id"]
+            .as_str()
+            .context("missing public Flickr photo ID")?;
+        ids.push(id.to_owned());
+        if photo["isPublic"] == true && matches!(photo["license"].as_u64(), Some(1..=6 | 9 | 10)) {
+            entries.push(search_source(&origin, photo));
+        }
+    }
+    // Compare unfiltered page IDs so a page of excluded photos still advances.
+    ids.sort_unstable();
+    ids.dedup();
+    let has_more = photos["fetchedEnd"] == false;
+    Ok(PublicPage {
+        ids,
+        entries,
+        has_more,
+    })
 }
 
 fn search_source(origin: &str, photo: &Value) -> Result<Source> {
@@ -314,6 +376,9 @@ fn resolve(client: &Client, source: Source, quality: Quality) -> Result<Resoluti
     match response.status() {
         StatusCode::OK => {}
         StatusCode::TOO_MANY_REQUESTS => return Ok(Resolution::RateLimited),
+        StatusCode::NOT_FOUND | StatusCode::GONE => {
+            return Ok(Resolution::Skipped("photo unavailable"));
+        }
         StatusCode::UNAUTHORIZED | StatusCode::FORBIDDEN => {
             return Ok(Resolution::AccessDenied);
         }
