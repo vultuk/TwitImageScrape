@@ -47,7 +47,7 @@ Supply one hashtag, with or without `#`, using letters, numbers and underscores.
 - `--output` selects the exact destination directory. By default, the program creates a safe directory under `images/` from the first 60 characters of the term after removing leading hashes. Punctuation other than hyphens becomes underscores.
 - Files use the SHA-256 hash of the full URL and the detected image extension. Identical URLs are downloaded once. Changed or renewed URLs can produce separate files for the same picture. Existing files are preserved.
 - The downloader accepts HTTPS images up to 20 MiB and 8192 pixels per side. It checks that JPEG, PNG, GIF or WebP data can be decoded before saving the original bytes.
-- The summary reports saved, skipped and failed downloads. Exit status 0 includes empty searches. Status 1 means a search, setup or download failed. Invalid CLI arguments return 2. For HTTP 401 or 403 check API access and credentials. For 429 wait for the provider's quota to reset.
+- The summary reports saved, skipped and failed downloads. Successful runs return 0, including empty searches. Setup, search and download failures return 1, as does invalid provider input such as a multi-word Instagram hashtag. CLI parsing errors such as `--limit 0` return 2. For HTTP 401 or 403 check API access and credentials. For 429 wait for the provider's quota to reset.
 
 Only download and reuse images as allowed by the provider's terms and the rights holder.
 
