@@ -212,8 +212,8 @@ fn artwork_text(photo: &Value) -> bool {
                         ["poser", "animation"]
                             | ["second", "life"]
                             | ["virtual", "photography"]
-                            | ["digital", "art" | "painting"]
-                            | ["3d", "render"]
+                            | ["digital", "art" | "painting" | "illustration"]
+                            | ["3d", "render" | "rendering" | "art"]
                             | ["ai", "generated" | "art"]
                     )
                 })
@@ -303,7 +303,7 @@ fn source(item: Item) -> Result<Source> {
 
 fn resolve(client: &Client, source: Source, quality: Quality) -> Result<Resolution> {
     if source.artwork {
-        return Ok(Resolution::Skipped("tagged digital artwork or screenshot"));
+        return Ok(Resolution::Skipped("digital artwork or screenshot"));
     }
     let id = source.id.as_str();
     let response = client
@@ -487,4 +487,14 @@ fn flickr_filter_tags() {
     )
     .unwrap();
     assert!(!source(item).unwrap().artwork);
+}
+
+#[test]
+fn flickr_filter_artwork_phrases() {
+    for field in ["title", "description"] {
+        for phrase in ["Digital illustration", "3D rendering", "3D art"] {
+            let photo = serde_json::json!({field: format!("Portrait ({phrase})")});
+            assert!(artwork_text(&photo), "missed {phrase} in {field}");
+        }
+    }
 }
