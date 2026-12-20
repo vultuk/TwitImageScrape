@@ -15,6 +15,16 @@ Look in `images/sunset/` for up to three photos. Quote hashtags so the shell pas
 
 For repeated use, run `cargo install --locked --path .` to put `twitimagescrape` on your Cargo binary path.
 
+## Flickr photo filter
+
+Flickr searches automatically skip items classified as non-photos and entries with tags that indicate digital artwork, virtual worlds, AI-generated images or screenshots. The filter matches whole tags such as `secondlife`, `virtualphotography`, `digitalart` and `aiart`. It also checks titles and descriptions for phrases such as “Second Life” and “Poser animation”. These metadata checks can miss artwork or skip a mislabeled photograph.
+
+Filtered items count as skipped and leave room for more photos under `--limit`. The CLI checks up to 20 recent feed entries. If every entry in a nonempty feed is skipped, it checks up to 20 more results from one public Flickr search for all the same tags. It stops after the feed if the feed is empty, any photo qualifies, a check fails, Flickr denies page access or a rate limit applies.
+
+The extra search requests photos only, with SafeSearch enabled and [Creative Commons and public domain filters](https://www.flickr.com/creativecommons/). Each result still needs matching license information and explicit download permission on its photo page. Check the license before reuse. It may require attribution, noncommercial use, sharing adaptations under the same license or distributing only unchanged copies.
+
+A search can return fewer photos than requested or none at all. Earlier downloads stay in place. Use `--output` with a new directory to keep the new results separate.
+
 ## Flickr image quality
 
 By default, Flickr searches select the largest permitted size advertised on each public photo page. Use `--quality` to set a maximum long edge. This option applies only to Flickr.
@@ -30,9 +40,9 @@ twitimagescrape --provider flickr --quality medium --limit 5 mountains
 | `large` | 1024 px |
 | `original` (default) | Best available up to 8192 px |
 
-Flickr may offer only a reduced copy of the upload. The CLI reports the advertised dimensions of the selected size, ignores square thumbnail crops and never guesses original URLs. It tries a smaller listed size if the selected image is missing (HTTP 404), invalid or too large. If no listed size fits, it can use the small image from the feed after confirming permission. It stops trying sizes for a photo on access denial, rate limiting or a disk error.
+Flickr may offer only a reduced copy of the upload. The CLI reports the advertised dimensions of the selected size, ignores square thumbnail crops and never guesses original URLs. It tries a smaller listed size if the selected image is missing (HTTP 404), invalid or too large. If no listed size fits, the CLI can use the small image from the feed after confirming permission. Extra search results require an advertised size on the photo page. It stops trying sizes for a photo on access denial, rate limiting or a disk error.
 
-The CLI checks public page metadata for up to 20 feed entries. It skips photos with downloads disabled, restricted content and videos. If it cannot verify the photo ID or download permission, it counts a failure and leaves that photo untouched. Changes to Flickr’s page format can prevent these checks. A rate limit on photo pages stops further batches of checks.
+The CLI skips photos with downloads disabled, restricted content and videos. If it cannot verify the photo ID or download permission, it counts a failure and leaves that photo untouched. Changes to Flickr’s page format can prevent these checks. A rate limit on photo pages stops further batches of checks.
 
 ## X and Instagram
 
@@ -62,7 +72,7 @@ Supply one hashtag, with or without `#`, using letters, numbers and underscores.
 ## Downloads and limits
 
 - `--limit` counts unique photos to try, including existing files and failed downloads. Flickr counts multiple sizes of one photo once. Skips and failures during permission checks are reported separately from this limit. The default is 10 and the range is 1–1000. X and Instagram each stop after at most 10 pages of results. A search may return fewer images than requested.
-- `--concurrency` bounds concurrent photo-page checks and downloads. The default is 4 and the range is 1–16. Photo-page checks time out after 10 seconds and read up to 2 MiB. Other requests time out after 30 seconds. Redirects are disabled.
+- `--concurrency` bounds concurrent photo-page checks and downloads. The default is 4 and the range is 1–16. Photo-page checks and the extra public search time out after 10 seconds and read up to 2 MiB each. Other requests time out after 30 seconds. Redirects are disabled.
 - `--output` selects the exact destination directory. By default, the program creates a safe directory under `images/` from the first 60 characters of the term after removing leading hashes. Punctuation other than hyphens becomes underscores.
 - Files use the SHA-256 hash of the full URL and the detected image extension. Identical URLs are downloaded once. Changed or renewed URLs can produce separate files for the same picture. Existing files are preserved.
 - The downloader accepts HTTPS images up to 20 MiB and 8192 pixels per side. It checks that JPEG, PNG, GIF or WebP data can be decoded before saving the original bytes.

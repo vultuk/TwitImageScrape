@@ -17,6 +17,7 @@ struct Feed {
 struct Item {
     link: String,
     media: Media,
+    tags: Option<String>,
 }
 
 #[derive(Deserialize)]
@@ -28,33 +29,51 @@ struct Source {
     id: String,
     link: Url,
     feed: String,
+    artwork: bool,
+    search_license: Option<u64>,
 }
 
 enum Resolution {
     Allowed(Photo),
     Skipped(&'static str),
+    AccessDenied,
     RateLimited,
 }
 
 pub fn search(client: &Client, endpoint: &str, cli: &Cli) -> Result<Search> {
+    let tags = cli.term.strip_prefix('#').unwrap_or(&cli.term);
     let feed: Feed = json(client.get(endpoint).query(&[
-        ("tags", cli.term.strip_prefix('#').unwrap_or(&cli.term)),
+        ("tags", tags),
         ("format", "json"),
         ("nojsoncallback", "1"),
     ]))?;
-    let quality = cli.quality.unwrap_or_default();
-    let limit = usize::from(cli.limit);
     let mut result = Search::default();
     let mut seen = HashSet::new();
-    let mut items = feed
-        .items
-        .into_iter()
-        .take(20)
-        .map(source)
-        .filter(|item| match item {
-            Ok(photo) => seen.insert(photo.id.clone()),
-            Err(_) => true,
-        });
+    let entries = feed.items.into_iter().take(20).map(source);
+    let denied = collect_photos(client, cli, entries, &mut seen, &mut result);
+    if result.photos.is_empty() && result.skipped > 0 && result.failed == 0 && !denied {
+        eprintln!("No eligible feed photos, checking one public Flickr search page");
+        let entries = public_search(client, endpoint, tags)?;
+        collect_photos(client, cli, entries.into_iter(), &mut seen, &mut result);
+    }
+    Ok(result)
+}
+
+// Keep HTTP access denial distinct from a creator disabling downloads.
+fn collect_photos(
+    client: &Client,
+    cli: &Cli,
+    entries: impl Iterator<Item = Result<Source>>,
+    seen: &mut HashSet<String>,
+    result: &mut Search,
+) -> bool {
+    let quality = cli.quality.unwrap_or_default();
+    let limit = usize::from(cli.limit);
+    let mut denied = false;
+    let mut items = entries.filter(|item| match item {
+        Ok(photo) => seen.insert(photo.id.clone()),
+        Err(_) => true,
+    });
     let mut throttled = false;
     // Request only as many pages as we still need, preserving feed order within each batch.
     while !throttled && result.photos.len() < limit {
@@ -75,6 +94,11 @@ pub fn search(client: &Client, endpoint: &str, cli: &Cli) -> Result<Search> {
                         eprintln!("Skipping Flickr photo: {reason}");
                         result.skipped += 1;
                     }
+                    Ok(Resolution::AccessDenied) => {
+                        eprintln!("Skipping Flickr photo: access denied");
+                        denied = true;
+                        result.skipped += 1;
+                    }
                     Ok(Resolution::RateLimited) => {
                         eprintln!("Flickr rate limited photo requests (429), try again later");
                         result.failed += 1;
@@ -88,7 +112,112 @@ pub fn search(client: &Client, endpoint: &str, cli: &Cli) -> Result<Search> {
             }
         });
     }
-    Ok(result)
+    denied
+}
+
+fn public_search(client: &Client, endpoint: &str, tags: &str) -> Result<Vec<Result<Source>>> {
+    // Both the search and each photo page stay on the configured Flickr origin.
+    let origin = Url::parse(endpoint)?.origin().ascii_serialization();
+    let response = client
+        .get(format!("{origin}/search/"))
+        .query(&[
+            ("tags", tags),
+            ("tag_mode", "all"),
+            ("content_type", "1"),
+            ("safe_search", "1"),
+            ("license", "1,2,3,4,5,6,9,10"),
+        ])
+        .timeout(Duration::from_secs(10))
+        .send()
+        .map_err(|_| anyhow!("public Flickr search failed"))?;
+    ensure!(
+        response.status() == StatusCode::OK,
+        "public Flickr search returned {}",
+        response.status()
+    );
+    let mut html = Vec::new();
+    response
+        .take(2 * 1024 * 1024)
+        .read_to_end(&mut html)
+        .context("incomplete public Flickr search page")?;
+    let html = String::from_utf8_lossy(&html);
+    let main = html
+        .split_once(r#""main":"#)
+        .map(|(_, body)| body.trim_start())
+        .filter(|body| body.starts_with(r#"{"search-photos-lite-models""#))
+        .context("missing public Flickr search metadata")?;
+    let data = Value::deserialize(&mut serde_json::Deserializer::from_str(main))
+        .map_err(|_| anyhow!("invalid public Flickr search metadata"))?;
+    let entries = data
+        .pointer("/search-photos-lite-models/0/data/photos/data/_data")
+        .and_then(Value::as_array)
+        .context("missing public Flickr photo list")?;
+    Ok(entries
+        .iter()
+        .take(20)
+        .map(|entry| &entry["data"])
+        .filter(|photo| {
+            photo["isPublic"] == true && matches!(photo["license"].as_u64(), Some(1..=6 | 9 | 10))
+        })
+        .map(|photo| search_source(&origin, photo))
+        .collect())
+}
+
+fn search_source(origin: &str, photo: &Value) -> Result<Source> {
+    let id = photo["id"].as_str().context("missing search ID")?;
+    let owner = photo["pathAlias"]
+        .as_str()
+        .filter(|v| !v.is_empty())
+        .or_else(|| photo["ownerNsid"].as_str())
+        .context("missing search owner")?;
+    ensure!(
+        !matches!(owner, "" | "." | "..")
+            && owner
+                .bytes()
+                .all(|b| b.is_ascii_alphanumeric() || b"@._-".contains(&b))
+            && !id.is_empty()
+            && id.bytes().all(|b| b.is_ascii_digit()),
+        "invalid Flickr search path"
+    );
+    let small = photo
+        .pointer("/sizes/data/s/data/url")
+        .and_then(Value::as_str)
+        .context("missing public Flickr preview")?;
+    let mut candidate = source(Item {
+        link: format!("{origin}/photos/{owner}/{id}/"),
+        media: Media {
+            m: small.to_owned(),
+        },
+        tags: None,
+    })?;
+    candidate.search_license = photo["license"].as_u64();
+    candidate.artwork = artwork_text(photo);
+    Ok(candidate)
+}
+
+fn artwork_text(photo: &Value) -> bool {
+    ["title", "description"]
+        .iter()
+        .filter_map(|key| photo[*key].as_str())
+        .any(|text| {
+            let text = text.to_ascii_lowercase();
+            let words: Vec<_> = text
+                .split(|c: char| !c.is_alphanumeric())
+                .filter(|word| !word.is_empty())
+                .collect();
+            words.iter().any(|word| artwork_tags(word))
+                || words.windows(2).any(|pair| {
+                    matches!(
+                        pair,
+                        ["poser", "animation"]
+                            | ["second", "life"]
+                            | ["virtual", "photography"]
+                            | ["digital", "art" | "painting"]
+                            | ["3d", "render"]
+                            | ["ai", "generated" | "art"]
+                    )
+                })
+        })
 }
 
 fn trusted(raw: &str, host: &str) -> Option<Url> {
@@ -129,6 +258,28 @@ fn media_url(raw: &str, id: &str) -> Option<String> {
     Some(url.to_string())
 }
 
+// Flickr can label virtual-world captures as photos. Match whole tags to avoid
+// rejecting ordinary terms like "art", "digital" or "model".
+fn artwork_tags(tags: &str) -> bool {
+    tags.split_whitespace().any(|tag| {
+        matches!(
+            tag.to_ascii_lowercase().replace(['-', '_'], "").as_str(),
+            "secondlife"
+                | "virtualphotography"
+                | "digitalart"
+                | "digitalpainting"
+                | "digitalillustration"
+                | "3drender"
+                | "3drendering"
+                | "3dart"
+                | "aigenerated"
+                | "aigeneratedart"
+                | "aiart"
+                | "screenshot"
+        )
+    })
+}
+
 fn source(item: Item) -> Result<Source> {
     let link = trusted(&item.link, "www.flickr.com").context("invalid Flickr page link")?;
     let parts: Vec<_> = link.path().trim_matches('/').split('/').collect();
@@ -145,10 +296,15 @@ fn source(item: Item) -> Result<Source> {
         id: id.to_string(),
         link,
         feed,
+        artwork: item.tags.as_deref().is_some_and(artwork_tags),
+        search_license: None,
     })
 }
 
 fn resolve(client: &Client, source: Source, quality: Quality) -> Result<Resolution> {
+    if source.artwork {
+        return Ok(Resolution::Skipped("tagged digital artwork or screenshot"));
+    }
     let id = source.id.as_str();
     let response = client
         .get(source.link)
@@ -159,7 +315,7 @@ fn resolve(client: &Client, source: Source, quality: Quality) -> Result<Resoluti
         StatusCode::OK => {}
         StatusCode::TOO_MANY_REQUESTS => return Ok(Resolution::RateLimited),
         StatusCode::UNAUTHORIZED | StatusCode::FORBIDDEN => {
-            return Ok(Resolution::Skipped("access denied"));
+            return Ok(Resolution::AccessDenied);
         }
         status => bail!("photo page returned {status}"),
     }
@@ -182,6 +338,30 @@ fn resolve(client: &Client, source: Source, quality: Quality) -> Result<Resoluti
     if model["isVideo"] == true || model["needsInterstitial"] == true {
         return Ok(Resolution::Skipped("restricted content or video"));
     }
+    // Public photo pages use contentType 0 for photographs. Pages
+    // may omit either field, so only filter explicitly classified items.
+    if model["mediaType"]
+        .as_str()
+        .is_some_and(|kind| !kind.eq_ignore_ascii_case("photo"))
+        || model["contentType"].as_u64().is_some_and(|kind| kind != 0)
+    {
+        return Ok(Resolution::Skipped(
+            "Flickr identifies this item as a non-photo",
+        ));
+    }
+    if let Some(license) = source.search_license
+        && (model["mediaType"] != "photo"
+            || model["contentType"] != 0
+            || model["isPublic"] == false
+            || model["license"] != license)
+    {
+        return Ok(Resolution::Skipped(
+            "photo classification or license changed",
+        ));
+    }
+    if artwork_text(model) {
+        return Ok(Resolution::Skipped("digital artwork or screenshot"));
+    }
     if model["engagement"]["canDownload"] == false {
         return Ok(Resolution::Skipped("downloads disabled"));
     }
@@ -191,6 +371,9 @@ fn resolve(client: &Client, source: Source, quality: Quality) -> Result<Resoluti
     );
     let mut urls = sizes(&model["sizes"], id, quality);
     if urls.is_empty() {
+        if source.search_license.is_some() {
+            return Ok(Resolution::Skipped("no permitted photo size listed"));
+        }
         eprintln!("Flickr photo {id}: no matching size listed, using the public feed image");
         urls.push(source.feed);
     }
@@ -272,4 +455,36 @@ fn quality_sizes() {
     assert_eq!(sizes(&advertised, "1", Quality::Original), expected[1..]);
     advertised.as_object_mut().unwrap().remove("l");
     assert_eq!(sizes(&advertised, "1", Quality::Large), expected[2..]);
+}
+
+#[test]
+fn flickr_filter_tags() {
+    for tags in [
+        "secondlife firestorm",
+        "model SECOND-LIFE",
+        "VirtualPhotography",
+        "digital_art",
+        "3D-render",
+        "AIgenerated",
+        "AI_ART",
+        "portrait screenshot",
+    ] {
+        assert!(artwork_tags(tags), "missed {tags}");
+    }
+    for tags in [
+        "",
+        "art digital model sl ai firestorm",
+        "secondlifestyle digitalartist aiartwork",
+        "digital photography",
+    ] {
+        assert!(!artwork_tags(tags), "excluded {tags}");
+    }
+    let item: Item = serde_json::from_str(
+        r#"{
+            "link":"https://www.flickr.com/photos/owner/1/",
+            "media":{"m":"https://live.staticflickr.com/12/1_a_m.jpg"}
+        }"#,
+    )
+    .unwrap();
+    assert!(!source(item).unwrap().artwork);
 }

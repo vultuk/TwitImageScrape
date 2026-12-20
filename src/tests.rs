@@ -632,3 +632,248 @@ fn quality_download_checks_actual_dimensions() {
     assert_eq!(reqs[3].path, "/12/1_a_t.jpg");
     assert_eq!((stats.saved, stats.failed), (1, 0));
 }
+
+#[test]
+fn flickr_filter_feed() {
+    let cli = Cli::parse_from(["test", "-p", "flickr", "-l", "1", "-c", "1", "portrait"]);
+    let original = "https://live.staticflickr.com/12/3_a_o.jpg";
+    let (result, requests) = fixture(
+        3,
+        |base, i| match i {
+            0 => {
+                let mut feed: Value = serde_json::from_slice(&feed(base, &[1, 2, 3, 4])).unwrap();
+                feed["items"][0]["tags"] = json!("portrait secondlife firestorm");
+                feed["items"][2]["tags"] = json!("art digital model firestorm");
+                (200, feed.to_string().into_bytes())
+            }
+            1 => (200, photo_page(2, json!({}), false)),
+            _ => {
+                let page = json!({
+                    "photoId":"3",
+                    "photoModel":{
+                        "id":"3","mediaType":"photo","contentType":0,
+                        "engagement":{"canDownload":true},
+                        "sizes":{"o":{"width":2000,"height":3000,"url":original}}
+                    }
+                });
+                (200, format!("initialView: {{params: {page}}}").into_bytes())
+            }
+        },
+        |api, client| api.search(client, &cli, dummy).unwrap(),
+    );
+    assert_eq!(requests[0].path, "/feed");
+    assert_eq!(requests[1].path, "/photos/owner/2/");
+    assert_eq!(requests[2].path, "/photos/owner/3/");
+    assert_eq!((result.skipped, result.failed), (2, 0));
+    assert_eq!(single_urls(result), [original]);
+}
+
+#[test]
+fn flickr_filter_empty() {
+    let cli = Cli::parse_from(["test", "-p", "flickr", "-c", "1", "portrait"]);
+    let (result, requests) = fixture(
+        6,
+        |base, i| match i {
+            0 => {
+                let mut feed: Value =
+                    serde_json::from_slice(&feed(base, &[1, 2, 3, 4, 5, 6])).unwrap();
+                feed["items"][0]["tags"] = json!("portrait ai-art");
+                feed["items"][1]["tags"] = json!("virtualPhotography");
+                (200, feed.to_string().into_bytes())
+            }
+            1 => (200, photo_page(3, json!({}), false)),
+            5 => (200, public_page(vec![])),
+            _ => {
+                let id = (i + 2).to_string();
+                let mut page = json!({
+                    "photoId":id,
+                    "photoModel":{"id":id,"engagement":{"canDownload":true}}
+                });
+                if i == 2 {
+                    page["photoModel"]["contentType"] = json!(2);
+                } else if i == 3 {
+                    page["photoModel"]["mediaType"] = json!("video");
+                } else {
+                    page["photoModel"]["description"] =
+                        json!(r#"<a href="https://maps.secondlife.com/">link</a>"#);
+                }
+                (200, format!("initialView: {{params: {page}}}").into_bytes())
+            }
+        },
+        |api, client| api.search(client, &cli, dummy).unwrap(),
+    );
+    assert_eq!(requests[1].path, "/photos/owner/3/");
+    assert_eq!(requests[5].path, "/search/");
+    assert_eq!((result.skipped, result.failed), (6, 0));
+    assert!(result.photos.is_empty());
+    let dir = tempfile::tempdir().unwrap();
+    let stats = download::run(&client().unwrap(), &result.photos, dir.path(), 1).unwrap();
+    assert_eq!((stats.saved, stats.failed), (0, 0));
+    assert_eq!(std::fs::read_dir(dir.path()).unwrap().count(), 0);
+}
+
+fn public_page(entries: Vec<Value>) -> Vec<u8> {
+    let data = json!({"main":{"search-photos-lite-models":[
+        {"data":{"photos":{"data":{"_data":entries}}}}
+    ]}});
+    format!("<script>data={data};</script>").into_bytes()
+}
+
+fn public_entry(id: usize) -> Value {
+    json!({"data":{
+        "id":id.to_string(), "isPublic":true, "license":4, "pathAlias":"artist",
+        "ownerNsid":"123@N00",
+        "sizes":{"data":{"s":{"data":{
+            "url":format!("//live.staticflickr.com/12/{id}_a_m.jpg")
+        }}}}
+    }})
+}
+
+fn search_photo(id: usize) -> Value {
+    json!({
+        "id":id.to_string(),"mediaType":"photo","contentType":0,"license":4,
+        "engagement":{"canDownload":true},
+        "sizes":{"o":{"width":2000,"height":3000,"url":format!("//live.staticflickr.com/12/{id}_a_o.jpg")}}
+    })
+}
+
+#[test]
+fn flickr_filter_fallback() {
+    let cli = Cli::parse_from([
+        "test",
+        "-p",
+        "flickr",
+        "-l",
+        "1",
+        "-c",
+        "1",
+        "#café,portrait",
+    ]);
+    let (result, reqs) = fixture(
+        8,
+        |base, i| match i {
+            0 => (200, feed(base, &[1])),
+            1 => (200, photo_page(1, json!({}), false)),
+            2 => {
+                let mut entries: Vec<_> = (1..=9).map(public_entry).collect();
+                entries[1]["data"]["title"] = json!("Poser animation");
+                entries[2]["data"]["pathAlias"] = Value::Null;
+                entries[6]["data"]["license"] = json!(1);
+                (200, public_page(entries))
+            }
+            _ => {
+                let mut photo = search_photo(i);
+                match i {
+                    3 => photo["engagement"]["canDownload"] = json!(false),
+                    4 => photo["description"] = json!("Made in Second Life."),
+                    5 => photo["license"] = json!(5),
+                    6 => photo["sizes"] = json!({}),
+                    7 => photo["license"] = json!(1),
+                    _ => {}
+                }
+                let page = json!({"photoId":i.to_string(),"photoModel":photo});
+                (200, format!("initialView: {{params: {page}}}").into_bytes())
+            }
+        },
+        |api, client| api.search(client, &cli, dummy).unwrap(),
+    );
+    assert_eq!(
+        reqs.iter()
+            .map(|request| request.path.as_str())
+            .collect::<Vec<_>>(),
+        [
+            "/feed",
+            "/photos/owner/1/",
+            "/search/",
+            "/photos/123@N00/3/",
+            "/photos/artist/4/",
+            "/photos/artist/5/",
+            "/photos/artist/6/",
+            "/photos/artist/7/"
+        ]
+    );
+    assert!(reqs.iter().all(|request| request.authorization.is_none()));
+    let query = &reqs[2].query;
+    assert_eq!(query.len(), 5);
+    assert_eq!(query["tags"], "café,portrait");
+    assert_eq!(query["tag_mode"], "all");
+    assert_eq!(query["content_type"], "1");
+    assert_eq!(query["safe_search"], "1");
+    assert_eq!(query["license"], "1,2,3,4,5,6,9,10");
+    assert_eq!((result.skipped, result.failed), (6, 0));
+    assert_eq!(
+        single_urls(result),
+        ["https://live.staticflickr.com/12/7_a_o.jpg"]
+    );
+}
+
+#[test]
+fn flickr_filter_stop_after_empty_partial_or_failed_feed() {
+    for (limit, status) in [
+        ("1", 200),
+        ("3", 200),
+        ("3", 401),
+        ("3", 403),
+        ("3", 429),
+        ("3", 500),
+    ] {
+        let cli = Cli::parse_from(["test", "-p", "flickr", "-l", limit, "portrait"]);
+        let (result, _) = fixture(
+            2,
+            |base, i| match i {
+                0 => (200, feed(base, &[1])),
+                _ => (status, photo_page(1, json!({}), true)),
+            },
+            |api, client| api.search(client, &cli, dummy).unwrap(),
+        );
+        assert_eq!(result.photos.len(), usize::from(status == 200));
+        assert_eq!(result.failed, usize::from(status == 429 || status == 500));
+    }
+    assert!(
+        search(&["-p", "flickr", "portrait"], &[r#"{"items":[]}"#])
+            .0
+            .unwrap()
+            .is_empty()
+    );
+}
+
+#[test]
+fn flickr_filter_stop_on_malformed_or_untrusted_public_results() {
+    let cli = Cli::parse_from(["test", "-p", "flickr", "portrait"]);
+    for status in [200, 403, 429] {
+        let (result, _) = fixture(
+            3,
+            |base, i| match i {
+                0 => (200, feed(base, &[1])),
+                1 => (200, photo_page(1, json!({}), false)),
+                _ => (
+                    status,
+                    br#"{"main":{"search-photos-lite-models":["#.to_vec(),
+                ),
+            },
+            |api, client| api.search(client, &cli, dummy),
+        );
+        assert!(result.is_err());
+    }
+    let (result, _) = fixture(
+        3,
+        |base, i| match i {
+            0 => (200, feed(base, &[1])),
+            1 => (200, photo_page(1, json!({}), false)),
+            _ => {
+                let mut entries = vec![public_entry(2); 21];
+                entries[0]["data"]["pathAlias"] = json!("../../outside");
+                entries[1]["data"]["sizes"]["data"]["s"]["data"]["url"] =
+                    json!("https://bad.invalid/12/2_a_m.jpg");
+                entries[2]["data"]["isPublic"] = json!(false);
+                for item in &mut entries[3..20] {
+                    item["data"]["license"] = json!(0);
+                }
+                (200, public_page(entries))
+            }
+        },
+        |api, client| api.search(client, &cli, dummy).unwrap(),
+    );
+    assert!(result.photos.is_empty());
+    assert_eq!(result.failed, 2);
+}
