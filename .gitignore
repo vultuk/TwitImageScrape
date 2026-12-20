@@ -4,3 +4,4 @@ images
 .pydevproject
 .project
 .idea/
+/target/
